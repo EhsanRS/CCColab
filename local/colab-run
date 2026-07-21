@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""colab-run: WSL-side CLI for the CCColab GPU bridge.
+
+Talks to the FastAPI server started by colab_bridge.py in a Colab notebook.
+Session (URL + token) is stored at ~/.colab-bridge/session.json.
+"""
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+
+import requests
+
+CONFIG_DIR = pathlib.Path.home() / ".colab-bridge"
+CONFIG_FILE = CONFIG_DIR / "session.json"
+POLL_INTERVAL = 0.4
+
+
+def load_session() -> dict:
+    if not CONFIG_FILE.exists():
+        sys.exit(
+            "no session — run: colab-run connect --url URL --token TOKEN\n"
+            "(get URL + token from the Colab cell that ran colab_bridge.py)"
+        )
+    return json.loads(CONFIG_FILE.read_text())
+
+
+def save_session(url: str, token: str) -> None:
+    CONFIG_DIR.mkdir(exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps({"url": url.rstrip("/"), "token": token}))
+    os.chmod(CONFIG_FILE, 0o600)
+
+
+def headers(sess: dict) -> dict:
+    return {"Authorization": f"Bearer {sess['token']}"}
+
+
+def cmd_connect(args):
+    save_session(args.url, args.token)
+    sess = load_session()
+    r = requests.get(f"{sess['url']}/health", headers=headers(sess), timeout=10)
+    r.raise_for_status()
+    info = r.json()
+    gpu = info.get("gpu_name") or ("yes" if info.get("gpu") else "none")
+    print(f"connected. gpu={gpu} python={info['python']} cwd={info['cwd']}")
+
+
+def cmd_status(args):
+    sess = load_session()
+    r = requests.get(f"{sess['url']}/health", headers=headers(sess), timeout=10)
+    r.raise_for_status()
+    print(json.dumps(r.json(), indent=2))
+
+
+def stream_job(sess: dict, job_id: str) -> int:
+    offset = 0
+    while True:
+        r = requests.get(
+            f"{sess['url']}/jobs/{job_id}",
+            params={"offset": offset},
+            headers=headers(sess),
+            timeout=30,
+        )
+        r.raise_for_status()
+        j = r.json()
+        chunk = j["stdout_chunk"]
+        if chunk:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+            offset = j["stdout_len"]
+        if j["state"] != "running":
+            if j["stderr"]:
+                sys.stderr.write(j["stderr"])
+                sys.stderr.flush()
+            return int(j["exit_code"] or 0)
+        time.sleep(POLL_INTERVAL)
+
+
+def cmd_exec(args):
+    sess = load_session()
+    code = args.code
+    if code.startswith("@"):
+        code = pathlib.Path(code[1:]).read_text()
+    r = requests.post(
+        f"{sess['url']}/jobs",
+        data={"mode": "exec", "code": code},
+        headers=headers(sess),
+        timeout=30,
+    )
+    r.raise_for_status()
+    sys.exit(stream_job(sess, r.json()["job_id"]))
+
+
+def cmd_run(args):
+    sess = load_session()
+    script_path = pathlib.Path(args.script)
+    if not script_path.exists():
+        sys.exit(f"no such file: {script_path}")
+    with open(script_path, "rb") as f:
+        r = requests.post(
+            f"{sess['url']}/files",
+            data={"path": script_path.name},
+            files={"file": (script_path.name, f)},
+            headers=headers(sess),
+            timeout=120,
+        )
+    r.raise_for_status()
+    r = requests.post(
+        f"{sess['url']}/jobs",
+        data={
+            "mode": "run",
+            "script": script_path.name,
+            "args": json.dumps(args.args),
+        },
+        headers=headers(sess),
+        timeout=30,
+    )
+    r.raise_for_status()
+    sys.exit(stream_job(sess, r.json()["job_id"]))
+
+
+def cmd_push(args):
+    sess = load_session()
+    local_path = pathlib.Path(args.local)
+    remote = args.remote or local_path.name
+    with open(local_path, "rb") as f:
+        r = requests.post(
+            f"{sess['url']}/files",
+            data={"path": remote},
+            files={"file": (local_path.name, f)},
+            headers=headers(sess),
+            timeout=600,
+        )
+    r.raise_for_status()
+    info = r.json()
+    print(f"pushed {local_path} -> {info['path']} ({info['size']} bytes)")
+
+
+def cmd_pull(args):
+    sess = load_session()
+    r = requests.get(
+        f"{sess['url']}/files",
+        params={"path": args.remote},
+        headers=headers(sess),
+        timeout=600,
+        stream=True,
+    )
+    r.raise_for_status()
+    local = pathlib.Path(args.local or pathlib.Path(args.remote).name)
+    with open(local, "wb") as f:
+        for chunk in r.iter_content(65536):
+            f.write(chunk)
+    print(f"pulled {args.remote} -> {local}")
+
+
+def cmd_reset(args):
+    sess = load_session()
+    r = requests.post(f"{sess['url']}/reset", headers=headers(sess), timeout=10)
+    r.raise_for_status()
+    print("kernel namespace reset")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="colab-run")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("connect", help="save session URL + token")
+    c.add_argument("--url", required=True)
+    c.add_argument("--token", required=True)
+    c.set_defaults(func=cmd_connect)
+
+    c = sub.add_parser("status", help="check GPU/health")
+    c.set_defaults(func=cmd_status)
+
+    c = sub.add_parser("exec", help="run inline code in the persistent kernel")
+    c.add_argument("code", help="python code, or @path/to/file.py")
+    c.set_defaults(func=cmd_exec)
+
+    c = sub.add_parser("run", help="upload a script and run it in a subprocess")
+    c.add_argument("script")
+    c.add_argument("args", nargs=argparse.REMAINDER)
+    c.set_defaults(func=cmd_run)
+
+    c = sub.add_parser("push", help="upload a file to the Colab workdir")
+    c.add_argument("local")
+    c.add_argument("remote", nargs="?")
+    c.set_defaults(func=cmd_push)
+
+    c = sub.add_parser("pull", help="download a file from the Colab workdir")
+    c.add_argument("remote")
+    c.add_argument("local", nargs="?")
+    c.set_defaults(func=cmd_pull)
+
+    c = sub.add_parser("reset", help="clear the persistent kernel namespace")
+    c.set_defaults(func=cmd_reset)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
